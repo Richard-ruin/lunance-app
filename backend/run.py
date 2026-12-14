@@ -1,34 +1,23 @@
 #!/usr/bin/env python3
-"""
-Script untuk menjalankan Lunance Backend Server
-"""
+"""Lunance Financial AI v2 — Backend Server Runner."""
 
-import uvicorn
 import os
-from dotenv import load_dotenv
+import uvicorn
 
-# Load environment variables
-load_dotenv()
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "D:/tmp/torchinductor")
+os.environ.setdefault("HF_HOME", "D:/tmp/hf-cache")
 
 if __name__ == "__main__":
-    # Konfigurasi server
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8000"))
-    debug = os.getenv("DEBUG", "True").lower() == "true"
-    
-    print("🚀 Memulai Lunance Backend Server...")
-    print(f"🌐 Host: {host}")
-    print(f"🔌 Port: {port}")
-    print(f"🐛 Debug Mode: {debug}")
-    print(f"📖 API Documentation: http://{host}:{port}/docs")
-    print("=" * 50)
-    
-    # Jalankan server
+    reload_mode = os.getenv("RELOAD", "false").lower() == "true"
+
+    print(f"Starting Lunance Financial AI v2 on http://{host}:{port}")
+    print(f"API Docs: http://localhost:{port}/docs")
     uvicorn.run(
         "app.main:app",
         host=host,
         port=port,
-        reload=debug,
-        access_log=debug,
-        log_level="info" if debug else "warning"
+        reload=reload_mode,
+        log_level="info",
     )

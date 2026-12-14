@@ -1,112 +1,43 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
+import '../core/app_theme.dart';
 import '../providers/auth_provider.dart';
-import '../utils/app_text_styles.dart';
 import 'auth/login_screen.dart';
-import 'onboarding/profile_setup_screen.dart';
-import 'onboarding/financial_setup_screen.dart';
-import 'dashboard/dashboard_screen.dart';
+import 'home/main_shell.dart';
+import 'onboarding/onboarding_screen.dart';
 
 class SplashScreen extends StatefulWidget {
-  const SplashScreen({Key? key}) : super(key: key);
+  const SplashScreen({super.key});
 
   @override
   State<SplashScreen> createState() => _SplashScreenState();
 }
 
-class _SplashScreenState extends State<SplashScreen>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _animationController;
-  late Animation<double> _fadeAnimation;
-  late Animation<double> _scaleAnimation;
-
-  // Standalone colors - no dependency on AppColors
-  static const Color _primary = Color(0xFF87CEEB); // Sky Blue
-  static const Color _primaryDark = Color(0xFF5BB3D9);
-  static const Color _white = Color(0xFFFFFFFF);
-  static const Color _shadow = Color(0x1A000000);
-
+class _SplashScreenState extends State<SplashScreen> {
   @override
   void initState() {
     super.initState();
-    
-    _animationController = AnimationController(
-      duration: const Duration(milliseconds: 1500),
-      vsync: this,
-    );
-
-    _fadeAnimation = Tween<double>(
-      begin: 0.0,
-      end: 1.0,
-    ).animate(CurvedAnimation(
-      parent: _animationController,
-      curve: const Interval(0.0, 0.6, curve: Curves.easeOut),
-    ));
-
-    _scaleAnimation = Tween<double>(
-      begin: 0.8,
-      end: 1.0,
-    ).animate(CurvedAnimation(
-      parent: _animationController,
-      curve: const Interval(0.0, 0.6, curve: Curves.elasticOut),
-    ));
-
-    _startSplashSequence();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
   }
 
-  void _startSplashSequence() async {
-    // Start animation
-    _animationController.forward();
-    
-    // Wait for animation to complete
-    await Future.delayed(const Duration(milliseconds: 1500));
-    
-    // Initialize auth
-    if (mounted) {
-      await context.read<AuthProvider>().initialize();
-      
-      // Wait additional time to complete 3 seconds
-      await Future.delayed(const Duration(milliseconds: 1500));
-      
-      // Navigate based on auth state
-      if (mounted) {
-        _navigateBasedOnAuthState();
-      }
-    }
-  }
+  Future<void> _bootstrap() async {
+    final auth = context.read<AuthProvider>();
+    await auth.initialize();
+    if (!mounted) return;
 
-  void _navigateBasedOnAuthState() {
-    final authProvider = context.read<AuthProvider>();
-    
-    Widget nextScreen;
-    
-    if (authProvider.isAuthenticated) {
-      if (authProvider.needsProfileSetup) {
-        nextScreen = const ProfileSetupScreen();
-      } else if (authProvider.needsFinancialSetup) {
-        nextScreen = const FinancialSetupScreen();
-      } else {
-        nextScreen = const DashboardScreen();
-      }
+    Widget next;
+    if (!auth.isAuthenticated) {
+      next = const LoginScreen();
+    } else if (!auth.user!.onboardingCompleted) {
+      next = const OnboardingScreen();
     } else {
-      nextScreen = const LoginScreen();
+      next = const MainShell();
     }
 
     Navigator.of(context).pushReplacement(
-      PageRouteBuilder(
-        pageBuilder: (context, animation, secondaryAnimation) => nextScreen,
-        transitionDuration: const Duration(milliseconds: 300),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) {
-          return FadeTransition(opacity: animation, child: child);
-        },
-      ),
+      MaterialPageRoute(builder: (_) => next),
     );
-  }
-
-  @override
-  void dispose() {
-    _animationController.dispose();
-    super.dispose();
   }
 
   @override
@@ -117,97 +48,36 @@ class _SplashScreenState extends State<SplashScreen>
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [
-              _primary,
-              _primaryDark,
-            ],
+            colors: [AppTheme.primaryNavy, AppTheme.accentTeal],
           ),
         ),
-        child: Center(
-          child: AnimatedBuilder(
-            animation: _animationController,
-            builder: (context, child) {
-              return FadeTransition(
-                opacity: _fadeAnimation,
-                child: ScaleTransition(
-                  scale: _scaleAnimation,
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      // Logo/Icon
-                      Container(
-                        width: 120,
-                        height: 120,
-                        decoration: BoxDecoration(
-                          color: _white,
-                          borderRadius: BorderRadius.circular(30),
-                          boxShadow: [
-                            BoxShadow(
-                              color: _shadow,
-                              blurRadius: 20,
-                              offset: const Offset(0, 10),
-                            ),
-                          ],
-                        ),
-                        child: const Icon(
-                          Icons.account_balance_wallet_rounded,
-                          size: 60,
-                          color: _primary,
-                        ),
-                      ),
-                      
-                      const SizedBox(height: 32),
-                      
-                      // App Name
-                      Text(
-                        'Lunance',
-                        style: const TextStyle(
-                          fontSize: 36,
-                          fontWeight: FontWeight.w700,
-                          color: _white,
-                        ),
-                      ),
-                      
-                      const SizedBox(height: 8),
-                      
-                      // Tagline
-                      Text(
-                        'Personal Finance AI Assistant',
-                        style: TextStyle(
-                          fontSize: 16,
-                          color: _white.withOpacity(0.9),
-                        ),
-                      ),
-                      
-                      const SizedBox(height: 48),
-                      
-                      // Loading indicator
-                      SizedBox(
-                        width: 40,
-                        height: 40,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 3,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            _white.withOpacity(0.8),
-                          ),
-                        ),
-                      ),
-                      
-                      const SizedBox(height: 16),
-                      
-                      // Loading text
-                      Text(
-                        'Memuat aplikasi...',
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: _white.withOpacity(0.8),
-                        ),
-                      ),
-                    ],
-                  ),
+        child: const Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.account_balance_wallet_rounded, size: 72, color: Colors.white),
+              SizedBox(height: 16),
+              Text(
+                'Lunance v2',
+                style: TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                  letterSpacing: -0.5,
                 ),
-              );
-            },
+              ),
+              SizedBox(height: 6),
+              Text(
+                'Local IndoBERT Financial AI',
+                style: TextStyle(fontSize: 14, color: Colors.white70),
+              ),
+              SizedBox(height: 28),
+              SizedBox(
+                width: 28,
+                height: 28,
+                child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
+              ),
+            ],
           ),
         ),
       ),

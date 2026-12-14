@@ -1,859 +1,540 @@
-# app/services/finance_service.py - COMPLETE Backend Finance Service (No Chatbot Dependencies)
+"""Core financial service: transactions, goals, 50/30/20 budget, health score, semantic search, and Excel export."""
 
-import logging
-from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional, Tuple
-from bson import ObjectId
-import statistics
+from __future__ import annotations
+
+import io
 from collections import defaultdict
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 
-from ..config.database import get_database
-from ..models.finance import Transaction, SavingsGoal, TransactionType, TransactionStatus, SavingsGoalStatus
-from ..models.user import User
-from ..utils.timezone_utils import IndonesiaDatetime, now_for_db
-from .financial_categories import IndonesianStudentCategories
+from bson import ObjectId
+from fastapi import HTTPException, status
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 
-logger = logging.getLogger(__name__)
+from ..core.database import get_db
+from ..core.timezone import ensure_wib, format_rupiah, get_period_range, now_wib, parse_date_or_now
+from ..ml.indobert_engine import get_indobert_engine
+from ..ml.taxonomy import (
+    CATEGORY_LABELS,
+    CATEGORY_TO_BUCKET,
+    INCOME_CATEGORIES,
+    bucket_for_category,
+)
+from ..schemas.finance import (
+    BucketStatus,
+    BudgetSummaryResponse,
+    GoalContribute,
+    GoalCreate,
+    GoalResponse,
+    GoalUpdate,
+    HealthScoreResponse,
+    SemanticSearchItem,
+    TransactionCreate,
+    TransactionResponse,
+    TransactionUpdate,
+)
+
+
+def _serialize_tx(doc: Dict[str, Any]) -> TransactionResponse:
+    return TransactionResponse(
+        id=str(doc["_id"]),
+        user_id=str(doc["user_id"]),
+        type=doc["type"],
+        amount=float(doc["amount"]),
+        category=doc["category"],
+        allocation_bucket=doc.get("allocation_bucket", bucket_for_category(doc["category"])),
+        description=doc["description"],
+        date=ensure_wib(doc["date"]),
+        source=doc.get("source", "manual"),
+        created_at=ensure_wib(doc.get("created_at", doc["date"])),
+    )
+
+
+def _serialize_goal(doc: Dict[str, Any]) -> GoalResponse:
+    target = float(doc["target_amount"])
+    current = float(doc.get("current_amount", 0.0))
+    remaining = max(0.0, target - current)
+    pct = round(min(100.0, (current / target * 100.0) if target > 0 else 0.0), 1)
+    deadline_months = doc.get("deadline_months")
+    monthly_saving = None
+    if deadline_months and deadline_months > 0 and remaining > 0:
+        monthly_saving = round(remaining / deadline_months, 0)
+
+    return GoalResponse(
+        id=str(doc["_id"]),
+        user_id=str(doc["user_id"]),
+        title=doc["title"],
+        target_amount=target,
+        current_amount=current,
+        remaining_amount=remaining,
+        progress_percentage=pct,
+        deadline_months=deadline_months,
+        recommended_monthly_saving=monthly_saving,
+        category=doc.get("category", "Target Tabungan Barang"),
+        status=doc.get("status", "active"),
+        notes=doc.get("notes"),
+        created_at=ensure_wib(doc["created_at"]),
+        updated_at=ensure_wib(doc.get("updated_at", doc["created_at"])),
+    )
+
 
 class FinanceService:
-    """Complete Finance Service for Finance Routes - NO Chatbot Dependencies"""
-    
-    def __init__(self):
-        self.db = get_database()
-        logger.info("✅ FinanceService initialized (Finance Routes Only)")
-    
-    def format_currency(self, amount: float) -> str:
-        """Format currency to Rupiah"""
-        return f"Rp {amount:,.0f}".replace(',', '.')
-    
-    # ==========================================
-    # TRANSACTION METHODS
-    # ==========================================
-    
-    async def create_transaction(self, user_id: str, transaction_data: Dict[str, Any]) -> Transaction:
-        """Create new transaction"""
-        try:
-            now = now_for_db()
-            
-            # Create transaction document
-            transaction_doc = {
-                "user_id": user_id,
-                "type": transaction_data["type"],
-                "amount": transaction_data["amount"],
-                "category": transaction_data["category"],
-                "description": transaction_data.get("description", ""),
-                "date": transaction_data.get("date", now),
-                "status": TransactionStatus.CONFIRMED.value,
-                "source": transaction_data.get("source", "manual"),
-                "tags": transaction_data.get("tags", []),
-                "notes": transaction_data.get("notes"),
-                "created_at": now,
-                "updated_at": now,
-                "confirmed_at": now
-            }
-            
-            result = self.db.transactions.insert_one(transaction_doc)
-            transaction_id = str(result.inserted_id)
-            
-            # Create Transaction object
-            transaction = Transaction(
-                id=transaction_id,
-                user_id=user_id,
-                type=TransactionType(transaction_data["type"]),
-                amount=transaction_data["amount"],
-                category=transaction_data["category"],
-                description=transaction_data.get("description", ""),
-                date=transaction_data.get("date", now),
-                status=TransactionStatus.CONFIRMED,
-                source=transaction_data.get("source", "manual"),
-                tags=transaction_data.get("tags", []),
-                notes=transaction_data.get("notes"),
-                created_at=now,
-                updated_at=now,
-                confirmed_at=now
-            )
-            
-            logger.info(f"✅ Transaction created: {transaction_id}")
-            return transaction
-            
-        except Exception as e:
-            logger.error(f"❌ Error creating transaction: {e}")
-            raise
-    
-    async def get_user_transactions(self, user_id: str, filters: Dict = None, 
-                                   limit: int = 50, offset: int = 0) -> List[Transaction]:
-        """Get user transactions with filters"""
-        try:
-            query = {"user_id": user_id}
-            
-            if filters:
-                if "type" in filters:
-                    query["type"] = filters["type"]
-                if "category" in filters:
-                    query["category"] = filters["category"]
-                if "status" in filters:
-                    query["status"] = filters["status"]
-                if "date" in filters:
-                    query["date"] = filters["date"]
-                if "budget_type" in filters:
-                    # Filter by budget type requires category lookup
-                    budget_type_categories = self._get_categories_by_budget_type(filters["budget_type"])
-                    query["category"] = {"$in": budget_type_categories}
-            
-            cursor = self.db.transactions.find(query).sort("date", -1).skip(offset).limit(limit)
-            
-            transactions = []
-            for doc in cursor:
-                transaction = Transaction.from_mongo(doc)
-                transactions.append(transaction)
-            
-            logger.info(f"📋 Retrieved {len(transactions)} transactions")
-            return transactions
-            
-        except Exception as e:
-            logger.error(f"❌ Error getting user transactions: {e}")
-            return []
-    
-    async def get_transaction_by_id(self, transaction_id: str, user_id: str) -> Optional[Transaction]:
-        """Get transaction by ID"""
-        try:
-            doc = self.db.transactions.find_one({
-                "_id": ObjectId(transaction_id),
-                "user_id": user_id
-            })
-            
-            if doc:
-                return Transaction.from_mongo(doc)
-            return None
-            
-        except Exception as e:
-            logger.error(f"❌ Error getting transaction: {e}")
-            return None
-    
-    async def update_transaction(self, transaction_id: str, user_id: str, update_data: Dict[str, Any]) -> bool:
-        """Update transaction"""
-        try:
-            update_data["updated_at"] = now_for_db()
-            
-            result = self.db.transactions.update_one(
-                {"_id": ObjectId(transaction_id), "user_id": user_id},
-                {"$set": update_data}
-            )
-            
-            success = result.modified_count > 0
-            if success:
-                logger.info(f"✅ Transaction updated: {transaction_id}")
-            
-            return success
-            
-        except Exception as e:
-            logger.error(f"❌ Error updating transaction: {e}")
-            return False
-    
-    async def delete_transaction(self, transaction_id: str, user_id: str) -> bool:
-        """Delete transaction"""
-        try:
-            result = self.db.transactions.delete_one({
-                "_id": ObjectId(transaction_id),
-                "user_id": user_id
-            })
-            
-            success = result.deleted_count > 0
-            if success:
-                logger.info(f"✅ Transaction deleted: {transaction_id}")
-            
-            return success
-            
-        except Exception as e:
-            logger.error(f"❌ Error deleting transaction: {e}")
-            return False
-    
-    # ==========================================
-    # SAVINGS GOALS METHODS
-    # ==========================================
-    
-    async def create_savings_goal(self, user_id: str, goal_data: Dict[str, Any]) -> SavingsGoal:
-        """Create new savings goal"""
-        try:
-            now = now_for_db()
-            
-            goal_doc = {
-                "user_id": user_id,
-                "item_name": goal_data["item_name"],
-                "target_amount": goal_data["target_amount"],
-                "current_amount": goal_data.get("current_amount", 0.0),
-                "description": goal_data.get("description"),
-                "target_date": goal_data.get("target_date"),
-                "status": SavingsGoalStatus.ACTIVE.value,
-                "monthly_target": goal_data.get("monthly_target"),
-                "source": goal_data.get("source", "manual"),
-                "tags": goal_data.get("tags", []),
-                "notes": goal_data.get("notes"),
-                "created_at": now,
-                "updated_at": now
-            }
-            
-            result = self.db.savings_goals.insert_one(goal_doc)
-            goal_id = str(result.inserted_id)
-            
-            # Create SavingsGoal object
-            goal = SavingsGoal(
-                id=goal_id,
-                user_id=user_id,
-                item_name=goal_data["item_name"],
-                target_amount=goal_data["target_amount"],
-                current_amount=goal_data.get("current_amount", 0.0),
-                description=goal_data.get("description"),
-                target_date=goal_data.get("target_date"),
-                status=SavingsGoalStatus.ACTIVE,
-                monthly_target=goal_data.get("monthly_target"),
-                source=goal_data.get("source", "manual"),
-                tags=goal_data.get("tags", []),
-                notes=goal_data.get("notes"),
-                created_at=now,
-                updated_at=now
-            )
-            
-            logger.info(f"✅ Savings goal created: {goal_id}")
-            return goal
-            
-        except Exception as e:
-            logger.error(f"❌ Error creating savings goal: {e}")
-            raise
-    
-    async def get_user_savings_goals(self, user_id: str, status: str = None) -> List[SavingsGoal]:
-        """Get user savings goals"""
-        try:
-            query = {"user_id": user_id}
-            
-            if status:
-                query["status"] = status
-            else:
-                query["status"] = {"$in": ["active", "paused", "completed"]}
-            
-            cursor = self.db.savings_goals.find(query).sort("created_at", -1)
-            
-            goals = []
-            for doc in cursor:
-                goal = SavingsGoal.from_mongo(doc)
-                goals.append(goal)
-            
-            logger.info(f"🎯 Retrieved {len(goals)} savings goals")
-            return goals
-            
-        except Exception as e:
-            logger.error(f"❌ Error getting savings goals: {e}")
-            return []
-    
-    async def get_savings_goal_by_id(self, goal_id: str, user_id: str) -> Optional[SavingsGoal]:
-        """Get savings goal by ID"""
-        try:
-            doc = self.db.savings_goals.find_one({
-                "_id": ObjectId(goal_id),
-                "user_id": user_id
-            })
-            
-            if doc:
-                return SavingsGoal.from_mongo(doc)
-            return None
-            
-        except Exception as e:
-            logger.error(f"❌ Error getting savings goal: {e}")
-            return None
-    
-    async def update_savings_goal(self, goal_id: str, user_id: str, update_data: Dict[str, Any]) -> bool:
-        """Update savings goal"""
-        try:
-            update_data["updated_at"] = now_for_db()
-            
-            result = self.db.savings_goals.update_one(
-                {"_id": ObjectId(goal_id), "user_id": user_id},
-                {"$set": update_data}
-            )
-            
-            success = result.modified_count > 0
-            if success:
-                logger.info(f"✅ Savings goal updated: {goal_id}")
-            
-            return success
-            
-        except Exception as e:
-            logger.error(f"❌ Error updating savings goal: {e}")
-            return False
-    
-    async def delete_savings_goal(self, goal_id: str, user_id: str) -> bool:
-        """Delete savings goal"""
-        try:
-            result = self.db.savings_goals.delete_one({
-                "_id": ObjectId(goal_id),
-                "user_id": user_id
-            })
-            
-            success = result.deleted_count > 0
-            if success:
-                logger.info(f"✅ Savings goal deleted: {goal_id}")
-            
-            return success
-            
-        except Exception as e:
-            logger.error(f"❌ Error deleting savings goal: {e}")
-            return False
-    
-    async def add_savings_to_goal(self, goal_id: str, user_id: str, amount: float) -> bool:
-        """Add savings to goal"""
-        try:
-            goal = await self.get_savings_goal_by_id(goal_id, user_id)
-            if not goal:
-                return False
-            
-            new_amount = goal.current_amount + amount
-            status = goal.status
-            
-            # Check if goal completed
-            if new_amount >= goal.target_amount and status == SavingsGoalStatus.ACTIVE:
-                status = SavingsGoalStatus.COMPLETED
-                completed_at = now_for_db()
-                update_data = {
-                    "current_amount": new_amount,
-                    "status": status.value,
-                    "completed_at": completed_at,
-                    "updated_at": now_for_db()
-                }
-            else:
-                update_data = {
-                    "current_amount": new_amount,
-                    "updated_at": now_for_db()
-                }
-            
-            result = self.db.savings_goals.update_one(
-                {"_id": ObjectId(goal_id), "user_id": user_id},
-                {"$set": update_data}
-            )
-            
-            success = result.modified_count > 0
-            if success:
-                logger.info(f"✅ Added {amount} to savings goal: {goal_id}")
-            
-            return success
-            
-        except Exception as e:
-            logger.error(f"❌ Error adding savings to goal: {e}")
-            return False
-    
-    # ==========================================
-    # FINANCIAL ANALYTICS METHODS
-    # ==========================================
-    
-    async def get_financial_summary(self, user_id: str, period: str = "monthly", 
-                                   start_date: Optional[datetime] = None, 
-                                   end_date: Optional[datetime] = None):
-        """Get financial summary for a period"""
-        try:
-            # Set date range based on period
-            if not start_date or not end_date:
-                now = datetime.now()
-                if period == "daily":
-                    start_date = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                    end_date = now.replace(hour=23, minute=59, second=59, microsecond=999999)
-                elif period == "weekly":
-                    start_date = now - timedelta(days=7)
-                    end_date = now
-                elif period == "monthly":
-                    start_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                    end_date = now
-                elif period == "yearly":
-                    start_date = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-                    end_date = now
-            
-            # Query transactions
-            query = {
-                "user_id": user_id,
-                "status": TransactionStatus.CONFIRMED.value,
-                "date": {"$gte": start_date, "$lte": end_date}
-            }
-            
-            transactions = list(self.db.transactions.find(query))
-            
-            # Calculate summary
-            total_income = 0.0
-            total_expense = 0.0
-            income_count = 0
-            expense_count = 0
-            expense_categories = defaultdict(float)
-            income_categories = defaultdict(float)
-            
-            for trans in transactions:
-                amount = trans["amount"]
-                category = trans["category"]
-                trans_type = trans["type"]
-                
-                if trans_type == "income":
-                    total_income += amount
-                    income_count += 1
-                    income_categories[category] += amount
-                elif trans_type == "expense":
-                    total_expense += amount
-                    expense_count += 1
-                    expense_categories[category] += amount
-            
-            # Create summary object
-            class FinancialSummary:
-                def __init__(self):
-                    self.user_id = user_id
-                    self.period = period
-                    self.total_income = total_income
-                    self.total_expense = total_expense
-                    self.net_balance = total_income - total_expense
-                    self.income_count = income_count
-                    self.expense_count = expense_count
-                    self.income_categories = dict(income_categories)
-                    self.expense_categories = dict(expense_categories)
-                    self.start_date = start_date
-                    self.end_date = end_date
-                    self.generated_at = now_for_db()
-            
-            summary = FinancialSummary()
-            logger.info(f"📈 Financial summary generated for period: {period}")
-            return summary
-            
-        except Exception as e:
-            logger.error(f"❌ Error generating financial summary: {e}")
-            return None
-    
-    async def get_monthly_budget_performance(self, user_id: str) -> Dict[str, Any]:
-        """Get 50/30/20 budget performance for current month"""
-        try:
-            # Get user's monthly income
-            user_doc = self.db.users.find_one({"_id": ObjectId(user_id)})
-            if not user_doc or not user_doc.get("financial_settings"):
-                return {"has_budget": False, "error": "No financial settings found"}
-            
-            monthly_income = user_doc["financial_settings"].get("monthly_income", 0)
-            if monthly_income <= 0:
-                return {"has_budget": False, "error": "No monthly income set"}
-            
-            # Calculate budget allocations (50/30/20)
-            needs_budget = monthly_income * 0.5
-            wants_budget = monthly_income * 0.3
-            savings_budget = monthly_income * 0.2
-            
-            # Get current month spending by budget type
-            spending = await self.get_current_month_spending_by_budget_type(user_id)
-            
-            needs_spent = spending.get("needs", 0)
-            wants_spent = spending.get("wants", 0)
-            savings_spent = spending.get("savings", 0)
-            
-            # Calculate performance metrics
-            def calculate_performance(budget: float, spent: float) -> Dict[str, Any]:
-                remaining = budget - spent
-                percentage_used = (spent / budget * 100) if budget > 0 else 0
-                
-                if percentage_used > 100:
-                    status = "over_budget"
-                elif percentage_used > 80:
-                    status = "warning"
-                elif percentage_used > 50:
-                    status = "good"
-                else:
-                    status = "excellent"
-                
-                return {
-                    "budget": budget,
-                    "spent": spent,
-                    "remaining": remaining,
-                    "percentage_used": percentage_used,
-                    "status": status,
-                    "formatted_budget": self.format_currency(budget),
-                    "formatted_spent": self.format_currency(spent),
-                    "formatted_remaining": self.format_currency(remaining)
-                }
-            
-            performance = {
-                "needs": calculate_performance(needs_budget, needs_spent),
-                "wants": calculate_performance(wants_budget, wants_spent),
-                "savings": calculate_performance(savings_budget, savings_spent)
-            }
-            
-            # Overall budget health
-            total_spent = needs_spent + wants_spent + savings_spent
-            total_budget = monthly_income
-            overall_percentage = (total_spent / total_budget * 100) if total_budget > 0 else 0
-            
-            if overall_percentage > 100:
-                budget_health = "critical"
-            elif overall_percentage > 90:
-                budget_health = "warning"
-            elif overall_percentage > 70:
-                budget_health = "good"
-            else:
-                budget_health = "excellent"
-            
-            # Generate recommendations
-            recommendations = []
-            if performance["needs"]["status"] == "over_budget":
-                recommendations.append("⚠️ Pengeluaran NEEDS melebihi 50% - review kebutuhan pokok")
-            if performance["wants"]["status"] == "over_budget":
-                recommendations.append("🔍 Pengeluaran WANTS melebihi 30% - kurangi lifestyle spending")
-            if performance["savings"]["percentage_used"] < 50:
-                recommendations.append("📈 Peluang menabung lebih besar - tingkatkan savings")
-            
-            if not recommendations:
-                recommendations.append("✅ Budget performance baik - pertahankan pola ini!")
-            
-            budget_data = {
-                "has_budget": True,
-                "method": "50/30/20 Elizabeth Warren",
-                "base_income": monthly_income,
-                "current_month": datetime.now().strftime("%B %Y"),
-                "performance": performance,
-                "overall": {
-                    "total_spent": total_spent,
-                    "total_budget": total_budget,
-                    "percentage_used": overall_percentage,
-                    "budget_health": budget_health,
-                    "formatted_total_spent": self.format_currency(total_spent),
-                    "formatted_total_budget": self.format_currency(total_budget)
-                },
-                "recommendations": recommendations
-            }
-            
-            logger.info(f"📊 Budget performance calculated")
-            return budget_data
-            
-        except Exception as e:
-            logger.error(f"❌ Error calculating budget performance: {e}")
-            return {
-                "has_budget": False,
-                "error": str(e)
-            }
-    
-    async def get_current_month_spending_by_budget_type(self, user_id: str) -> Dict[str, float]:
-        """Get current month spending categorized by budget type (needs/wants/savings)"""
-        try:
-            # Get current month date range
-            now = datetime.now()
-            start_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            end_date = now
-            
-            # Query current month expenses
-            query = {
-                "user_id": user_id,
-                "type": "expense",
-                "status": TransactionStatus.CONFIRMED.value,
-                "date": {"$gte": start_date, "$lte": end_date}
-            }
-            
-            transactions = list(self.db.transactions.find(query))
-            
-            # Initialize spending by budget type
-            spending = {
-                "needs": 0.0,
-                "wants": 0.0,
-                "savings": 0.0
-            }
-            
-            # Categorize transactions by budget type
-            for trans in transactions:
-                category = trans["category"]
-                amount = trans["amount"]
-                
-                # Get budget type for this category
-                budget_type = self._get_budget_type_from_category(category)
-                spending[budget_type] += amount
-            
-            logger.info(f"💳 Current month spending calculated: {spending}")
-            return spending
-            
-        except Exception as e:
-            logger.error(f"❌ Error calculating current month spending: {e}")
-            return {"needs": 0.0, "wants": 0.0, "savings": 0.0}
-    
-    def _get_budget_type_from_category(self, category: str) -> str:
-        """Get budget type using IndonesianStudentCategories"""
-        try:
-            return IndonesianStudentCategories.get_budget_type(category)
-            
-        except Exception as e:
-            logger.error(f"❌ Error getting budget type for category '{category}': {e}")
-            
-            # Fallback categorization
-            category_lower = category.lower()
-            
-            # NEEDS keywords
-            needs_keywords = [
-                'kos', 'kost', 'sewa', 'listrik', 'air', 'tempat tinggal',
-                'makan', 'makanan', 'nasi', 'lauk', 'groceries', 'masak',
-                'transport', 'transportasi', 'angkot', 'bus', 'bensin', 'parkir',
-                'buku', 'alat tulis', 'print', 'ukt', 'spp', 'kuliah', 'pendidikan',
-                'internet', 'wifi', 'pulsa', 'kuota', 'komunikasi',
-                'obat', 'dokter', 'shampo', 'sabun', 'pasta gigi', 'kesehatan'
+    # ------------------------------------------------------------------
+    # Transactions CRUD + IndoBERT Auto-Categorization & Semantic Search
+    # ------------------------------------------------------------------
+    def _resolve_category(self, tx_type: str, description: str, provided_category: Optional[str]) -> str:
+        if provided_category and provided_category in CATEGORY_TO_BUCKET:
+            return provided_category
+        engine = get_indobert_engine()
+        cat, _ = engine.predict_category(description)
+        if tx_type == "income" and cat not in INCOME_CATEGORIES:
+            return "Uang Saku/Kiriman Ortu"
+        if tx_type == "expense" and cat in INCOME_CATEGORIES:
+            return "Jajan & Kopi"
+        return cat
+
+    def create_transaction(self, user_id: str, data: TransactionCreate) -> TransactionResponse:
+        db = get_db()
+        category = self._resolve_category(data.type, data.description, data.category)
+        bucket = "income" if data.type == "income" else bucket_for_category(category)
+        tx_date = parse_date_or_now(data.date)
+        now = now_wib()
+
+        doc = {
+            "user_id": user_id,
+            "type": data.type,
+            "amount": float(data.amount),
+            "category": category,
+            "allocation_bucket": bucket,
+            "description": data.description.strip(),
+            "date": tx_date,
+            "source": data.source,
+            "created_at": now,
+            "updated_at": now,
+        }
+        res = db.transactions.insert_one(doc)
+        doc["_id"] = res.inserted_id
+        return _serialize_tx(doc)
+
+    def list_transactions(
+        self,
+        user_id: str,
+        tx_type: Optional[str] = None,
+        category: Optional[str] = None,
+        period: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 100,
+        skip: int = 0,
+    ) -> List[TransactionResponse]:
+        db = get_db()
+        query: Dict[str, Any] = {"user_id": user_id}
+        if tx_type in ("income", "expense"):
+            query["type"] = tx_type
+        if category:
+            query["category"] = category
+        if period:
+            start, end, _ = get_period_range(period)
+            query["date"] = {"$gte": start, "$lte": end}
+        if search:
+            query["$or"] = [
+                {"description": {"$regex": search, "$options": "i"}},
+                {"category": {"$regex": search, "$options": "i"}},
             ]
-            
-            # SAVINGS keywords
-            savings_keywords = [
-                'tabungan', 'saving', 'simpan', 'deposito', 'menabung',
-                'dana darurat', 'emergency', 'darurat', 'cadangan',
-                'investasi', 'reksadana', 'saham', 'obligasi', 'crypto',
-                'modal usaha', 'masa depan', 'pensiun'
-            ]
-            
-            # Check NEEDS first
-            for keyword in needs_keywords:
-                if keyword in category_lower:
-                    return "needs"
-            
-            # Check SAVINGS second
-            for keyword in savings_keywords:
-                if keyword in category_lower:
-                    return "savings"
-            
-            # Default to WANTS
-            return "wants"
-    
-    async def _calculate_real_total_savings(self, user_id: str) -> float:
-        """Calculate real total savings (income - expenses + initial savings)"""
-        try:
-            # Get user's initial savings
-            user_doc = self.db.users.find_one({"_id": ObjectId(user_id)})
-            initial_savings = 0.0
-            if user_doc and user_doc.get("financial_settings"):
-                initial_savings = user_doc["financial_settings"].get("current_savings", 0.0)
-            
-            # Get all confirmed transactions
-            query = {
-                "user_id": user_id,
-                "status": TransactionStatus.CONFIRMED.value
-            }
-            
-            transactions = list(self.db.transactions.find(query))
-            
-            total_income = 0.0
-            total_expense = 0.0
-            
-            for trans in transactions:
-                amount = trans["amount"]
-                if trans["type"] == "income":
-                    total_income += amount
-                elif trans["type"] == "expense":
-                    total_expense += amount
-            
-            # Calculate real savings
-            real_savings = initial_savings + total_income - total_expense
-            
-            logger.info(f"💰 Real total savings calculated: {self.format_currency(real_savings)}")
-            return real_savings
-            
-        except Exception as e:
-            logger.error(f"❌ Error calculating real total savings: {e}")
-            return 0.0
-    
-    # ==========================================
-    # DASHBOARD METHODS
-    # ==========================================
-    
-    async def get_financial_dashboard(self, user_id: str) -> Dict[str, Any]:
-        """Get comprehensive financial dashboard"""
-        try:
-            # Get user financial settings
-            user_doc = self.db.users.find_one({"_id": ObjectId(user_id)})
-            if not user_doc:
-                return {"error": "User not found"}
-            
-            financial_settings = user_doc.get("financial_settings", {})
-            
-            # Get real total savings
-            real_total_savings = await self._calculate_real_total_savings(user_id)
-            
-            # Get recent transactions
-            recent_transactions = await self.get_user_transactions(user_id, limit=10)
-            
-            # Get active savings goals
-            active_goals = await self.get_user_savings_goals(user_id, status="active")
-            
-            # Get budget performance
-            budget_performance = await self.get_monthly_budget_performance(user_id)
-            
-            dashboard_data = {
-                "user_id": user_id,
-                "real_total_savings": real_total_savings,
-                "user_financial_settings": {
-                    "monthly_income": financial_settings.get("monthly_income", 0.0),
-                    "initial_savings": financial_settings.get("current_savings", 0.0),
-                    "primary_bank": financial_settings.get("primary_bank", ""),
-                    "last_budget_reset": financial_settings.get("last_budget_reset")
-                },
-                "calculated_totals": {
-                    "actual_current_savings": real_total_savings
-                },
-                "budget_performance": budget_performance,
-                "active_goals": {
-                    "count": len(active_goals),
-                    "goals": [
-                        {
-                            "id": goal.id,
-                            "item_name": goal.item_name,
-                            "target_amount": goal.target_amount,
-                            "current_amount": goal.current_amount,
-                            "progress_percentage": goal.progress_percentage,
-                            "status": goal.status.value
-                        }
-                        for goal in active_goals[:5]  # Top 5 goals
-                    ]
-                },
-                "recent_activity": {
-                    "transactions": [
-                        {
-                            "id": trans.id,
-                            "type": trans.type.value,
-                            "amount": trans.amount,
-                            "category": trans.category,
-                            "description": trans.description,
-                            "date": trans.date,
-                            "relative_time": self._calculate_relative_time(trans.date)
-                        }
-                        for trans in recent_transactions
-                    ],
-                    "transaction_count": len(recent_transactions)
-                },
-                "sync_status": {
-                    "needs_sync": False,
-                    "last_sync": now_for_db()
-                }
-            }
-            
-            logger.info(f"📊 Financial dashboard generated")
-            return dashboard_data
-            
-        except Exception as e:
-            logger.error(f"❌ Error generating financial dashboard: {e}")
-            return {
-                "error": str(e)
-            }
-    
-    async def get_financial_dashboard_50_30_20(self, user_id: str) -> Dict[str, Any]:
-        """Get 50/30/20 specific dashboard"""
-        try:
-            # Get base dashboard
-            dashboard_data = await self.get_financial_dashboard(user_id)
-            
-            if "error" in dashboard_data:
-                return dashboard_data
-            
-            # Add 50/30/20 specific analysis
-            budget_performance = dashboard_data.get("budget_performance", {})
-            
-            # Enhanced insights for 50/30/20
-            insights = {
-                "strongest_category": "unknown",
-                "needs_attention": "none"
-            }
-            
-            if budget_performance.get("has_budget"):
-                performance = budget_performance.get("performance", {})
-                
-                # Find strongest performing category
-                best_performance = min(
-                    performance.get("needs", {}).get("percentage_used", 100),
-                    performance.get("wants", {}).get("percentage_used", 100),
-                    performance.get("savings", {}).get("percentage_used", 100)
+
+        cursor = db.transactions.find(query).sort("date", -1).skip(skip).limit(limit)
+        return [_serialize_tx(doc) for doc in cursor]
+
+    def update_transaction(self, user_id: str, tx_id: str, data: TransactionUpdate) -> TransactionResponse:
+        if not ObjectId.is_valid(tx_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ID transaksi tidak valid.")
+        db = get_db()
+        existing = db.transactions.find_one({"_id": ObjectId(tx_id), "user_id": user_id})
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaksi tidak ditemukan.")
+
+        updates: Dict[str, Any] = {"updated_at": now_wib()}
+        new_type = data.type or existing["type"]
+        if data.type is not None:
+            updates["type"] = data.type
+        if data.amount is not None:
+            updates["amount"] = float(data.amount)
+        if data.description is not None:
+            updates["description"] = data.description.strip()
+        if data.category is not None:
+            updates["category"] = data.category
+            updates["allocation_bucket"] = "income" if new_type == "income" else bucket_for_category(data.category)
+        if data.date is not None:
+            updates["date"] = parse_date_or_now(data.date)
+
+        db.transactions.update_one({"_id": ObjectId(tx_id)}, {"$set": updates})
+        updated = db.transactions.find_one({"_id": ObjectId(tx_id)})
+        return _serialize_tx(updated)
+
+    def delete_transaction(self, user_id: str, tx_id: str) -> bool:
+        if not ObjectId.is_valid(tx_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ID transaksi tidak valid.")
+        db = get_db()
+        res = db.transactions.delete_one({"_id": ObjectId(tx_id), "user_id": user_id})
+        if res.deleted_count == 0:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaksi tidak ditemukan.")
+        return True
+
+    def semantic_search_transactions(
+        self,
+        user_id: str,
+        query: str,
+        top_k: int = 10,
+        min_score: float = 0.35,
+    ) -> List[SemanticSearchItem]:
+        db = get_db()
+        docs = list(db.transactions.find({"user_id": user_id}).sort("date", -1).limit(300))
+        if not docs:
+            return []
+
+        candidates = [f"{d['description']} ({d['category']})" for d in docs]
+        engine = get_indobert_engine()
+        ranked = engine.semantic_search(query, candidates, top_k=top_k)
+
+        results: List[SemanticSearchItem] = []
+        for idx, score in ranked:
+            if score >= min_score:
+                results.append(
+                    SemanticSearchItem(
+                        transaction=_serialize_tx(docs[idx]),
+                        similarity_score=round(float(score), 4),
+                    )
                 )
-                
-                for category, perf in performance.items():
-                    if perf.get("percentage_used", 100) == best_performance:
-                        insights["strongest_category"] = category
-                        break
-                
-                # Find category that needs attention
-                for category, perf in performance.items():
-                    if perf.get("status") in ["over_budget", "warning"]:
-                        insights["needs_attention"] = category
-                        break
-            
-            # Add 50/30/20 specific data
-            dashboard_data.update({
-                "method": "50/30/20 Elizabeth Warren",
-                "insights": insights,
-                "wants_budget_goals": {
-                    "goals": dashboard_data["active_goals"]["goals"],
-                    "total_goals": dashboard_data["active_goals"]["count"],
-                    "total_allocated": sum(goal["current_amount"] for goal in dashboard_data["active_goals"]["goals"]),
-                    "total_target": sum(goal["target_amount"] for goal in dashboard_data["active_goals"]["goals"])
-                }
-            })
-            
-            return dashboard_data
-            
-        except Exception as e:
-            logger.error(f"❌ Error generating 50/30/20 dashboard: {e}")
-            return {
-                "error": str(e)
-            }
-    
-    # ==========================================
-    # UTILITY METHODS
-    # ==========================================
-    
-    def _get_categories_by_budget_type(self, budget_type: str) -> List[str]:
-        """Get categories that belong to a budget type"""
-        try:
-            if budget_type == "needs":
-                return IndonesianStudentCategories.get_all_needs_categories()
-            elif budget_type == "wants":
-                return IndonesianStudentCategories.get_all_wants_categories()
-            elif budget_type == "savings":
-                return IndonesianStudentCategories.get_all_savings_categories()
+        return results
+
+    # ------------------------------------------------------------------
+    # Savings Goals CRUD + Contribute
+    # ------------------------------------------------------------------
+    def create_goal(self, user_id: str, data: GoalCreate) -> GoalResponse:
+        db = get_db()
+        now = now_wib()
+        goal_status = "completed" if data.current_amount >= data.target_amount else "active"
+        doc = {
+            "user_id": user_id,
+            "title": data.title.strip(),
+            "target_amount": float(data.target_amount),
+            "current_amount": float(data.current_amount),
+            "deadline_months": data.deadline_months,
+            "category": data.category,
+            "status": goal_status,
+            "notes": data.notes,
+            "created_at": now,
+            "updated_at": now,
+        }
+        res = db.goals.insert_one(doc)
+        doc["_id"] = res.inserted_id
+        return _serialize_goal(doc)
+
+    def list_goals(self, user_id: str, status_filter: Optional[str] = None) -> List[GoalResponse]:
+        db = get_db()
+        query: Dict[str, Any] = {"user_id": user_id}
+        if status_filter:
+            query["status"] = status_filter
+        docs = db.goals.find(query).sort("created_at", -1)
+        return [_serialize_goal(d) for d in docs]
+
+    def update_goal(self, user_id: str, goal_id: str, data: GoalUpdate) -> GoalResponse:
+        if not ObjectId.is_valid(goal_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ID goal tidak valid.")
+        db = get_db()
+        existing = db.goals.find_one({"_id": ObjectId(goal_id), "user_id": user_id})
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target tabungan tidak ditemukan.")
+
+        updates: Dict[str, Any] = {"updated_at": now_wib()}
+        if data.title is not None:
+            updates["title"] = data.title.strip()
+        if data.target_amount is not None:
+            updates["target_amount"] = float(data.target_amount)
+        if data.current_amount is not None:
+            updates["current_amount"] = float(data.current_amount)
+        if data.deadline_months is not None:
+            updates["deadline_months"] = data.deadline_months
+        if data.notes is not None:
+            updates["notes"] = data.notes
+        if data.status is not None:
+            updates["status"] = data.status
+        else:
+            t_amt = updates.get("target_amount", existing["target_amount"])
+            c_amt = updates.get("current_amount", existing.get("current_amount", 0.0))
+            if c_amt >= t_amt:
+                updates["status"] = "completed"
+
+        db.goals.update_one({"_id": ObjectId(goal_id)}, {"$set": updates})
+        updated = db.goals.find_one({"_id": ObjectId(goal_id)})
+        return _serialize_goal(updated)
+
+    def contribute_goal(self, user_id: str, goal_id: str, data: GoalContribute) -> GoalResponse:
+        if not ObjectId.is_valid(goal_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ID goal tidak valid.")
+        db = get_db()
+        existing = db.goals.find_one({"_id": ObjectId(goal_id), "user_id": user_id})
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target tabungan tidak ditemukan.")
+
+        new_amount = float(existing.get("current_amount", 0.0)) + float(data.amount)
+        new_status = "completed" if new_amount >= float(existing["target_amount"]) else existing.get("status", "active")
+        db.goals.update_one(
+            {"_id": ObjectId(goal_id)},
+            {"$set": {"current_amount": new_amount, "status": new_status, "updated_at": now_wib()}},
+        )
+
+        if data.record_as_transaction:
+            self.create_transaction(
+                user_id,
+                TransactionCreate(
+                    type="expense",
+                    amount=data.amount,
+                    category="Tabungan & Dana Darurat",
+                    description=f"Setor tabungan target: {existing['title']}",
+                    source="manual",
+                ),
+            )
+
+        updated = db.goals.find_one({"_id": ObjectId(goal_id)})
+        return _serialize_goal(updated)
+
+    def delete_goal(self, user_id: str, goal_id: str) -> bool:
+        if not ObjectId.is_valid(goal_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ID goal tidak valid.")
+        db = get_db()
+        res = db.goals.delete_one({"_id": ObjectId(goal_id), "user_id": user_id})
+        if res.deleted_count == 0:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target tabungan tidak ditemukan.")
+        return True
+
+    # ------------------------------------------------------------------
+    # 50/30/20 Budget Summary & Financial Health Score
+    # ------------------------------------------------------------------
+    def _compute_real_balance(self, user_doc: Dict[str, Any]) -> float:
+        db = get_db()
+        user_id = str(user_doc["_id"])
+        initial_savings = float(user_doc.get("current_savings", 0.0))
+        pipeline = [
+            {"$match": {"user_id": user_id}},
+            {"$group": {"_id": "$type", "total": {"$sum": "$amount"}}},
+        ]
+        totals = {row["_id"]: float(row["total"]) for row in db.transactions.aggregate(pipeline)}
+        return initial_savings + totals.get("income", 0.0) - totals.get("expense", 0.0)
+
+    def get_budget_summary(self, user_doc: Dict[str, Any], period: str = "this_month") -> BudgetSummaryResponse:
+        db = get_db()
+        user_id = str(user_doc["_id"])
+        start, end, period_label = get_period_range(period)
+
+        txs = list(db.transactions.find({"user_id": user_id, "date": {"$gte": start, "$lte": end}}))
+        total_income = sum(float(t["amount"]) for t in txs if t["type"] == "income")
+        total_expense = sum(float(t["amount"]) for t in txs if t["type"] == "expense")
+
+        profile_income = float(user_doc.get("monthly_income", 0.0))
+        income_base = max(total_income, profile_income)
+
+        alloc = user_doc.get("budget_allocation") or {"needs": 50.0, "wants": 30.0, "savings": 20.0}
+        bucket_spent: Dict[str, float] = {"needs": 0.0, "wants": 0.0, "savings": 0.0}
+        cat_totals: Dict[str, Dict[str, Any]] = {}
+
+        for t in txs:
+            if t["type"] != "expense":
+                continue
+            cat = t["category"]
+            b = t.get("allocation_bucket") or bucket_for_category(cat)
+            if b not in bucket_spent:
+                b = "wants"
+            bucket_spent[b] += float(t["amount"])
+            if cat not in cat_totals:
+                cat_totals[cat] = {"category": cat, "bucket": b, "total": 0.0, "count": 0}
+            cat_totals[cat]["total"] += float(t["amount"])
+            cat_totals[cat]["count"] += 1
+
+        buckets: Dict[str, BucketStatus] = {}
+        for b_name in ("needs", "wants", "savings"):
+            pct_target = float(alloc.get(b_name, 20.0))
+            limit_amt = round(income_base * (pct_target / 100.0), 0)
+            spent = round(bucket_spent[b_name], 0)
+            remaining = round(limit_amt - spent, 0)
+            usage_pct = round((spent / limit_amt * 100.0), 1) if limit_amt > 0 else (100.0 if spent > 0 else 0.0)
+            if b_name == "savings":
+                b_status = "safe"
+            elif usage_pct > 100.0:
+                b_status = "over"
+            elif usage_pct >= 80.0:
+                b_status = "warning"
             else:
-                return []
-        except:
-            # Fallback
-            return []
-    
-    def _parse_datetime_from_string(self, date_str: Any) -> datetime:
-        """Parse datetime from string or return current time"""
-        if not date_str:
-            return now_for_db()
-        
-        if isinstance(date_str, datetime):
-            return date_str
-        
-        if isinstance(date_str, str):
-            try:
-                return datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-            except:
-                return now_for_db()
-        
-        return now_for_db()
-    
-    def _calculate_relative_time(self, date_obj: datetime) -> str:
-        """Calculate relative time string"""
-        try:
-            now = datetime.now()
-            if date_obj.tzinfo is not None:
-                date_obj = date_obj.replace(tzinfo=None)
-            
-            difference = now - date_obj
-            
-            if difference.days > 0:
-                if difference.days == 1:
-                    return '1 hari lalu'
-                elif difference.days < 7:
-                    return f'{difference.days} hari lalu'
-                elif difference.days < 30:
-                    weeks = difference.days // 7
-                    return f'{weeks} minggu lalu'
-                else:
-                    months = difference.days // 30
-                    return f'{months} bulan lalu'
-            
-            hours = difference.seconds // 3600
-            if hours > 0:
-                return f'{hours} jam lalu'
-            
-            minutes = difference.seconds // 60
-            if minutes > 0:
-                return f'{minutes} menit lalu'
-            
-            return 'Baru saja'
-        except Exception:
-            return 'Unknown'
+                b_status = "safe"
+
+            buckets[b_name] = BucketStatus(
+                bucket=b_name,
+                target_percent=pct_target,
+                budget_limit=limit_amt,
+                spent=spent,
+                remaining=remaining,
+                usage_percent=usage_pct,
+                status=b_status,
+            )
+
+        breakdown = sorted(cat_totals.values(), key=lambda x: x["total"], reverse=True)
+        for item in breakdown:
+            item["percentage"] = round((item["total"] / total_expense * 100.0), 1) if total_expense > 0 else 0.0
+
+        return BudgetSummaryResponse(
+            period=period,
+            period_label=period_label,
+            monthly_income_base=income_base,
+            total_income=round(total_income, 0),
+            total_expense=round(total_expense, 0),
+            net_cashflow=round(total_income - total_expense, 0),
+            real_savings_balance=round(self._compute_real_balance(user_doc), 0),
+            buckets=buckets,
+            category_breakdown=breakdown,
+            transaction_count=len(txs),
+        )
+
+    def get_health_score(self, user_doc: Dict[str, Any]) -> HealthScoreResponse:
+        summary = self.get_budget_summary(user_doc, period="this_month")
+        goals = self.list_goals(str(user_doc["_id"]), status_filter="active")
+
+        income_base = summary.monthly_income_base
+        expense = summary.total_expense
+        savings_tx = summary.buckets["savings"].spent
+        net_saved = max(0.0, income_base - (expense - savings_tx))
+
+        savings_rate = round((net_saved / income_base * 100.0), 1) if income_base > 0 else 0.0
+        expense_ratio = round((expense / income_base * 100.0), 1) if income_base > 0 else 0.0
+
+        # Scoring components (total 100):
+        # 1. Savings rate (max 35 pts, 20%+ = full)
+        savings_pts = min(35, int(round((savings_rate / 20.0) * 35))) if income_base > 0 else 15
+        # 2. Needs adherence (max 25 pts)
+        needs_u = summary.buckets["needs"].usage_percent
+        needs_pts = 25 if needs_u <= 100 else max(0, 25 - int((needs_u - 100) * 0.5))
+        # 3. Wants adherence (max 25 pts)
+        wants_u = summary.buckets["wants"].usage_percent
+        wants_pts = 25 if wants_u <= 100 else max(0, 25 - int((wants_u - 100) * 0.6))
+        # 4. Goal discipline (max 15 pts)
+        goal_pts = 15 if len(goals) > 0 else 8
+
+        total_score = max(0, min(100, savings_pts + needs_pts + wants_pts + goal_pts))
+        if total_score >= 85:
+            grade, status_label = "A", "Sangat Sehat"
+        elif total_score >= 70:
+            grade, status_label = "B", "Sehat"
+        elif total_score >= 55:
+            grade, status_label = "C", "Perlu Perhatian"
+        else:
+            grade, status_label = "D", "Kritis / Overbudget"
+
+        recs: List[str] = []
+        if summary.buckets["wants"].status == "over":
+            over_amt = abs(summary.buckets["wants"].remaining)
+            recs.append(
+                f"Pengeluaran kategori Keinginan (Wants) melebihi batas {format_rupiah(over_amt)}. "
+                "Kurangi jajan/hiburan non-esensial di sisa bulan ini."
+            )
+        if summary.buckets["needs"].status == "over":
+            recs.append("Pengeluaran Kebutuhan Pokok melewati 50% pemasukan — evaluasi pos makan atau utilitas rutin.")
+        if savings_rate < 20.0 and income_base > 0:
+            recs.append(
+                f"Rasio tabungan saat ini {savings_rate}%. Usahakan sisihkan minimal 20% "
+                f"({format_rupiah(income_base * 0.2)}) di awal bulan."
+            )
+        if not goals:
+            recs.append("Belum ada target tabungan aktif. Buat 1 target (misalnya Dana Darurat) agar menabung lebih terarah.")
+        if not recs:
+            recs.append("Alokasi 50/30/20 kamu sangat disiplin bulan ini! Pertahankan konsistensi menabung.")
+
+        return HealthScoreResponse(
+            score=total_score,
+            grade=grade,
+            status_label=status_label,
+            savings_rate_percent=savings_rate,
+            expense_to_income_percent=expense_ratio,
+            budget_adherence_score=needs_pts + wants_pts,
+            active_goals_count=len(goals),
+            metrics={
+                "savings_pts": savings_pts,
+                "needs_pts": needs_pts,
+                "wants_pts": wants_pts,
+                "goal_pts": goal_pts,
+                "real_savings_balance": summary.real_savings_balance,
+            },
+            recommendations=recs,
+        )
+
+    # ------------------------------------------------------------------
+    # Excel (.xlsx) Report Export
+    # ------------------------------------------------------------------
+    def export_excel_bytes(self, user_doc: Dict[str, Any], period: str = "this_month") -> bytes:
+        user_id = str(user_doc["_id"])
+        summary = self.get_budget_summary(user_doc, period=period)
+        txs = self.list_transactions(user_id, period=period, limit=1000)
+        goals = self.list_goals(user_id)
+
+        wb = Workbook()
+        header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+
+        # Sheet 1: Ringkasan
+        ws1 = wb.active
+        ws1.title = "Ringkasan"
+        ws1.append(["Laporan Keuangan Lunance", f"Periode: {summary.period_label}"])
+        ws1["A1"].font = Font(bold=True, size=14)
+        ws1.append([])
+        ws1.append(["Metrik", "Nilai (Rp)"])
+        for cell in ws1[3]:
+            cell.fill = header_fill
+            cell.font = header_font
+        ws1.append(["Total Pemasukan", summary.total_income])
+        ws1.append(["Total Pengeluaran", summary.total_expense])
+        ws1.append(["Arus Kas Bersih", summary.net_cashflow])
+        ws1.append(["Saldo Tabungan Real", summary.real_savings_balance])
+        ws1.append([])
+        ws1.append(["Pos 50/30/20", "Target (%)", "Batas (Rp)", "Terpakai (Rp)", "Sisa (Rp)", "Status"])
+        for cell in ws1[9]:
+            cell.fill = header_fill
+            cell.font = header_font
+        for b_key, b_val in summary.buckets.items():
+            ws1.append([b_key.upper(), b_val.target_percent, b_val.budget_limit, b_val.spent, b_val.remaining, b_val.status])
+
+        # Sheet 2: Transaksi
+        ws2 = wb.create_sheet("Transaksi")
+        ws2.append(["Tanggal", "Tipe", "Kategori", "Alokasi", "Deskripsi", "Nominal (Rp)", "Sumber"])
+        for cell in ws2[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center")
+        for t in txs:
+            ws2.append([
+                t.date.strftime("%Y-%m-%d %H:%M"),
+                "Pemasukan" if t.type == "income" else "Pengeluaran",
+                t.category,
+                t.allocation_bucket,
+                t.description,
+                t.amount,
+                t.source,
+            ])
+
+        # Sheet 3: Target Tabungan
+        ws3 = wb.create_sheet("Target Tabungan")
+        ws3.append(["Judul Target", "Target (Rp)", "Terkumpul (Rp)", "Progress (%)", "Status"])
+        for cell in ws3[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+        for g in goals:
+            ws3.append([g.title, g.target_amount, g.current_amount, g.progress_percentage, g.status])
+
+        for ws in (ws1, ws2, ws3):
+            for col in ws.columns:
+                max_len = max(len(str(c.value or "")) for c in col) + 3
+                ws.column_dimensions[col[0].column_letter].width = min(max_len, 42)
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+
+finance_service = FinanceService()

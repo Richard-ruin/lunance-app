@@ -1,57 +1,51 @@
 import 'package:flutter/material.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:provider/provider.dart';
+
+import 'core/app_config.dart';
+import 'core/app_theme.dart';
 import 'providers/auth_provider.dart';
 import 'providers/chat_provider.dart';
 import 'providers/finance_provider.dart';
-import 'providers/theme_provider.dart'; // Add this import
 import 'providers/prediction_provider.dart';
+import 'providers/theme_provider.dart';
 import 'screens/splash_screen.dart';
-import 'utils/timezone_utils.dart';
-import 'config/app_config.dart';
 
-void main() async {
-  // Ensure Flutter is initialized
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  
-  // Initialize timezone and locale - FIX UNTUK LOCALE ERROR
-  await IndonesiaTimeHelper.initialize();
-  
-  // Print app configuration in development
-  if (AppConfig.isDevelopment) {
-    AppConfig.printConfig();
-  }
-  
-  runApp(const LunanceApp());
+  await initializeDateFormatting('id_ID');
+  await AppConfig.load();
+
+  final themeProvider = ThemeProvider();
+  await themeProvider.load();
+
+  runApp(
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: themeProvider),
+        ChangeNotifierProvider(create: (_) => AuthProvider()),
+        ChangeNotifierProvider(create: (_) => FinanceProvider()),
+        ChangeNotifierProvider(create: (_) => ChatProvider()),
+        ChangeNotifierProvider(create: (_) => PredictionProvider()),
+      ],
+      child: const LunanceApp(),
+    ),
+  );
 }
 
 class LunanceApp extends StatelessWidget {
-  const LunanceApp({Key? key}) : super(key: key);
+  const LunanceApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return MultiProvider(
-      providers: [
-        ChangeNotifierProvider(create: (context) => ThemeProvider()..initialize()), // Add theme provider first
-        ChangeNotifierProvider(create: (context) => AuthProvider()),
-        ChangeNotifierProvider(create: (context) => ChatProvider()),
-        ChangeNotifierProvider(create: (context) => FinanceProvider()),
-        ChangeNotifierProvider(create: (context) => PredictionProvider()),
-      ],
-      child: Consumer<ThemeProvider>(
-        builder: (context, themeProvider, child) {
-          return MaterialApp(
-            title: AppConfig.appName,
-            debugShowCheckedModeBanner: false,
-            
-            // Use theme provider for theme management
-            theme: themeProvider.lightTheme,
-            darkTheme: themeProvider.darkTheme,
-            themeMode: themeProvider.themeMode,
-            
-            home: const SplashScreen(),
-          );
-        },
-      ),
+    final theme = context.watch<ThemeProvider>();
+    return MaterialApp(
+      title: 'Lunance AI',
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.lightTheme(),
+      darkTheme: AppTheme.darkTheme(),
+      themeMode: theme.mode,
+      home: const SplashScreen(),
     );
   }
 }
